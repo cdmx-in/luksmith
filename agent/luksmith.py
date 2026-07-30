@@ -32,6 +32,9 @@ COMPLIANCE_PATH = os.path.join(STATE_DIR, "compliance.json")
 # systemd-cryptenroll recovery keys: 64 modhex chars in 8 dash-joined groups.
 RECOVERY_KEY_RE = re.compile(r"\b(?:[cbdefghijklnrtuv]{8}-){7}[cbdefghijklnrtuv]{8}\b")
 
+# "New recovery key enrolled as key slot 3." / "New TPM2 token enrolled as key slot 3."
+SLOT_RE = re.compile(r"key slot (\d+)", re.IGNORECASE)
+
 TPM_FAILURE_MARKERS = (
     "Failed to unseal secret using TPM2",
     "TPM2 operation failed, falling back to traditional unlocking",
@@ -55,9 +58,59 @@ def run(cmd, **kwargs):
         return subprocess.CompletedProcess(cmd, 127, None, err)
 
 
+def scrub(text):
+    """Redact anything shaped like a recovery key.
+
+    Applied at the one place errors are printed: subprocess stderr/stdout can
+    echo back a just-minted key on a partial failure, and that text ends up in
+    logs, journals and support tickets.
+    """
+    return RECOVERY_KEY_RE.sub("[redacted]", text or "")
+
+
 def die(msg, code=1):
-    print(f"luksmith: error: {msg}", file=sys.stderr)
+    print(f"luksmith: error: {scrub(msg)}", file=sys.stderr)
     sys.exit(code)
+
+
+def parse_slot(p):
+    """Keyslot number out of a systemd-cryptenroll run, or None.
+
+    Searches BOTH streams: cryptenroll prints the recovery key itself on
+    stdout but its "New recovery key enrolled as key slot N." confirmation on
+    stderr. Parsing stdout alone always returned None, which silently disabled
+    orphan-slot reclamation and left `suspend` unable to remove its own
+    temporary slot.
+    """
+    m = SLOT_RE.search(p.stderr or "") or SLOT_RE.search(p.stdout or "")
+    return int(m.group(1)) if m else None
+
+
+def cryptenroll_auth(unlock_key_file, with_pin=False):
+    """How to hand systemd-cryptenroll an existing passphrase: (args, env).
+
+    Via $PASSWORD, not --unlock-key-file: that option only exists from systemd
+    v251 and Ubuntu 22.04 — a primary target — ships 249, where passing it
+    aborts with "unrecognized option". $PASSWORD has been honoured since
+    cryptenroll landed in v248, so it is the one non-interactive path that
+    works on every release we support. Exposure is no worse than the keyfile it
+    replaces: /proc/<pid>/environ is readable only by its (root) owner, and
+    nothing is written to a filesystem at all.
+
+    Exception: --tpm2-with-pin prompts for the NEW pin through the same
+    ask-password path, so $PASSWORD would silently become the PIN. That flag is
+    v251+ anyway, so there the keyfile option is both safe and available.
+    """
+    if not unlock_key_file:
+        return [], None
+    if with_pin:
+        return [f"--unlock-key-file={unlock_key_file}"], None
+    try:
+        with open(unlock_key_file) as f:
+            password = f.read()  # verbatim: --unlock-key-file does not strip
+    except OSError as e:
+        die(f"cannot read unlock key file {unlock_key_file}: {e}")
+    return [], {**os.environ, "PASSWORD": password}
 
 
 def load_json(path, default=None):
@@ -152,6 +205,83 @@ def luks_tokens(device):
     if p.returncode != 0:
         return []
     return re.findall(r"^\s+\d+:\s+(\S+)$", p.stdout, re.MULTILINE)
+
+
+def recovery_slots(device):
+    """Keyslots carrying a systemd-cryptenroll recovery-key token.
+
+    A line-prefix walk of `cryptsetup luksDump`, not a real LUKS2 header
+    parser: section headers sit at column 0, entries are "  N: TYPE", fields
+    are indented further. Good enough for cryptsetup's stable human-readable
+    dump.
+    """
+    p = run(["cryptsetup", "luksDump", device])
+    if p.returncode != 0:
+        return []
+    slots, section, token = [], "", ""
+    for line in p.stdout.splitlines():
+        if not line.strip():
+            continue
+        if not line[0].isspace():
+            section, token = line.strip(), ""
+            continue
+        if section != "Tokens:":
+            continue
+        m = re.match(r"\s+(\d+):\s+(\S+)", line)
+        if m:
+            token = m.group(2)
+            continue
+        m = re.match(r"\s+Keyslots?:\s+([\d\s]+)", line)
+        if m and token == "systemd-recovery":
+            slots += [int(x) for x in m.group(1).split()]
+    return sorted(set(slots))
+
+
+def wipe_slot(device, slot):
+    """Remove one keyslot, preferring systemd-cryptenroll.
+
+    `cryptsetup luksKillSlot` kills the keyslot but leaves the LUKS2 *token*
+    bound to it dangling in the header, and LUKS2 caps tokens at 32 — so a
+    long-lived machine leaks one per rotation. Fall back to it only on hosts
+    without systemd-cryptenroll, where the keyslot (the thing that actually
+    grants access) still goes away.
+    """
+    p = run(["systemd-cryptenroll", f"--wipe-slot={slot}", device])
+    if p.returncode != 0:
+        p = run(["cryptsetup", "luksKillSlot", "-q", device, str(slot)])
+    if p.returncode != 0:
+        print(f"luksmith: warning: could not wipe keyslot {slot}: "
+              f"{scrub((p.stderr or '').strip())}", file=sys.stderr)
+    return p.returncode == 0
+
+
+def luks_uuid(device):
+    p = run(["cryptsetup", "luksUUID", device])
+    return p.stdout.strip() if p.returncode == 0 else None
+
+
+def header_backup(device):
+    """One-time LUKS header backup before the first keyslot mutation.
+
+    A damaged header is total, unrecoverable data loss, and enroll/rotate
+    rewrite keyslots. Best-effort and idempotent (skipped once one exists for
+    this UUID); 0600, since the backup carries the encrypted keyslots.
+    """
+    # Own 0700 subdirectory: STATE_DIR itself must stay traversable for the
+    # unprivileged Intune discovery script that reads compliance.json.
+    backup_dir = os.path.join(STATE_DIR, "header-backup")
+    path = os.path.join(backup_dir, f"{luks_uuid(device) or 'unknown'}.img")
+    if os.path.exists(path):
+        return path
+    os.makedirs(backup_dir, mode=0o700, exist_ok=True)
+    os.chmod(backup_dir, 0o700)  # exist_ok skips mode on an existing dir
+    p = run(["cryptsetup", "luksHeaderBackup", device, "--header-backup-file", path])
+    if p.returncode != 0:
+        print(f"luksmith: warning: header backup failed: "
+              f"{scrub((p.stderr or '').strip())}", file=sys.stderr)
+        return None
+    os.chmod(path, 0o600)
+    return path
 
 
 def clevis_tpm2_slots(device):
@@ -278,20 +408,18 @@ def cmd_status(args):
 
 
 def enroll_recovery_key(device, unlock_key_file):
-    """Generate a recovery key slot; capture the key from stdout."""
-    cmd = ["systemd-cryptenroll", "--recovery-key"]
-    if unlock_key_file:
-        cmd.append(f"--unlock-key-file={unlock_key_file}")
-    cmd.append(device)
+    """Generate a recovery key slot; return (key, keyslot number or None)."""
+    auth_args, env = cryptenroll_auth(unlock_key_file)
+    cmd = ["systemd-cryptenroll", "--recovery-key"] + auth_args + [device]
     # Interactive when no unlock keyfile: systemd-cryptenroll prompts for the
     # existing passphrase itself, so inherit the TTY but capture stdout.
-    p = run(cmd, stdin=None)
+    p = run(cmd, stdin=None, env=env)
     if p.returncode != 0:
         die(f"systemd-cryptenroll --recovery-key failed: {(p.stderr or '').strip()}")
     m = RECOVERY_KEY_RE.search(p.stdout or "")
     if not m:
         die("could not parse recovery key from systemd-cryptenroll output")
-    return m.group(0)
+    return m.group(0), parse_slot(p)
 
 
 def tpm_bind(device, mode, pcrs, unlock_key_file, with_pin=False, tang_url=None):
@@ -302,6 +430,8 @@ def tpm_bind(device, mode, pcrs, unlock_key_file, with_pin=False, tang_url=None)
         # recovery keyslot still unlocks. No PCRs, so no drift/tss-hook needed.
         if not shutil.which("clevis"):
             die("clevis not installed (apt install clevis clevis-luks clevis-initramfs)")
+        if clevis_slot(device, "tang") is not None:
+            return  # idempotent: a re-enroll must not stack a second binding
         cmd = ["clevis", "luks", "bind", "-y", "-d", device, "tang",
                json.dumps({"url": tang_url})]  # -y: auto-trust the org's Tang key
         if unlock_key_file:
@@ -314,6 +444,8 @@ def tpm_bind(device, mode, pcrs, unlock_key_file, with_pin=False, tang_url=None)
     if mode == "clevis":
         if not shutil.which("clevis"):
             die("clevis not installed (apt install clevis clevis-luks clevis-tpm2 clevis-initramfs tpm2-tools)")
+        if clevis_tpm2_slot(device) is not None:
+            return  # idempotent
         cfg = json.dumps({"pcr_bank": "sha256", "pcr_ids": str(pcrs)})
         cmd = ["clevis", "luks", "bind", "-d", device, "tpm2", cfg]
         if unlock_key_file:
@@ -331,13 +463,14 @@ def tpm_bind(device, mode, pcrs, unlock_key_file, with_pin=False, tang_url=None)
                 print(f"luksmith: warning: tss hook install failed: {e}", file=sys.stderr)
         regen_initramfs()
     else:  # systemd (dracut / non-root volumes)
+        if "systemd-tpm2" in luks_tokens(device):
+            return  # idempotent
+        auth_args, env = cryptenroll_auth(unlock_key_file, with_pin)
         cmd = ["systemd-cryptenroll", "--tpm2-device=auto", f"--tpm2-pcrs={pcrs}"]
         if with_pin:
             cmd.append("--tpm2-with-pin=yes")  # PIN prompt is systemd's own
-        if unlock_key_file:
-            cmd.append(f"--unlock-key-file={unlock_key_file}")
-        cmd.append(device)
-        p = run(cmd, stdin=None)
+        cmd += auth_args + [device]
+        p = run(cmd, stdin=None, env=env)
         if p.returncode != 0:
             die(f"systemd-cryptenroll tpm2 enrollment failed: {(p.stderr or '').strip()}")
         # dracut native path: regenerate so the enrolled TPM2 token is picked
@@ -397,10 +530,25 @@ def cmd_enroll(args):
         state.update(device_id=resp["device_id"], device_token=resp["device_token"])
         save_json(STATE_PATH, state)
 
-    # 2. Recovery key first.
-    recovery_key = enroll_recovery_key(device, args.unlock_key_file)
+    header_backup(device)  # before anything rewrites the keyslots
 
-    # 3. ESCROW-FIRST GATE (BitLocker semantics): the key must be safely on
+    # 2. A previous attempt may have minted a recovery slot that was never
+    #    escrowed (enroll stops at the gate below). Reclaim it instead of
+    #    minting another one on every retry — LUKS2 has only 32 keyslots.
+    pending = state.pop("pending_recovery_slot", None)
+    if pending is not None:
+        wipe_slot(device, pending)
+
+    # 3. Recovery key first. Record what was in the header BEFORE minting, so
+    #    step 5 can never mistake the new slot for an old one.
+    superseded = set(recovery_slots(device)) | set(state.get("recovery_slots", []))
+    recovery_key, slot = enroll_recovery_key(device, args.unlock_key_file)
+    state["luks_device"] = device
+    state["recovery_escrowed"] = False
+    state["pending_recovery_slot"] = slot
+    save_json(STATE_PATH, state)
+
+    # 4. ESCROW-FIRST GATE (BitLocker semantics): the key must be safely on
     #    the server before any TPM auto-unlock exists. If escrow fails we
     #    stop here and the machine still requires its passphrase.
     ciphertext = encrypt_to_org_key(recovery_key, config["org_pubkey"])
@@ -411,7 +559,19 @@ def cmd_enroll(args):
     state["escrow_key_id"] = resp.get("key_id")
     del recovery_key, ciphertext
 
-    # 4. Only now: auto-unlock binding.
+    # 5. The portal holds exactly one key per device — that escrow was an
+    #    upsert, so every earlier recovery slot is now superseded: still a way
+    #    into the disk, but its key is held by nobody. Left in place they
+    #    accumulate on each re-enroll (say, switching mode) toward the 32-slot
+    #    ceiling. Retire them now, and only now: wiping before the replacement
+    #    was escrowed would break the gate above.
+    state["recovery_slots"] = [slot] if slot is not None else []
+    state.pop("pending_recovery_slot", None)
+    save_json(STATE_PATH, state)
+    for s in sorted(superseded - {slot}):
+        wipe_slot(device, s)
+
+    # 6. Only now: auto-unlock binding.
     if args.mode == "tang":
         # Network-bound: no TPM required, so bind regardless of has_tpm().
         tpm_bind(device, "tang", None, args.unlock_key_file, tang_url=args.tang_url)
@@ -432,7 +592,6 @@ def cmd_enroll(args):
                   "(is tpm2-tools installed?) — drift detection is disabled",
                   file=sys.stderr)
 
-    state["luks_device"] = device
     save_json(STATE_PATH, state)
     save_json(CONFIG_PATH, config)
     write_compliance(state)
@@ -448,15 +607,21 @@ def classify_boot(state):
     if not mode:
         return "no_tpm_binding"
     if mode in ("clevis", "tang"):
-        pin = "tpm2" if mode == "clevis" else "tang"
+        # Report what actually unlocked the disk. A Tang machine has no TPM at
+        # all, so calling a successful network unlock "tpm_unlock_ok" put
+        # "TPM unlock" on a host simultaneously reporting tpm_present:false —
+        # a visible contradiction, and it hid which of two very different
+        # unlock paths an operator is relying on.
+        pin, ok, missing = ("tpm2", "tpm_unlock_ok", "tpm_binding_missing") \
+            if mode == "clevis" else ("tang", "tang_unlock_ok", "tang_binding_missing")
         slot = clevis_slot(device, pin)
         if slot is None:
-            return "tpm_binding_missing"
+            return missing
         # If the secret can't be recovered now (drifted PCRs, or Tang server
         # unreachable), it can't have auto-unlocked this boot either -> a human
         # typed the recovery key.
         p = run(["clevis", "luks", "pass", "-d", device, "-s", str(slot)])
-        return "tpm_unlock_ok" if p.returncode == 0 else "fallback_used"
+        return ok if p.returncode == 0 else "fallback_used"
     # systemd mode: the initrd journal records the unseal outcome.
     p = run(["journalctl", "-b", "-o", "cat", "--no-pager"])
     text = p.stdout or ""
@@ -523,12 +688,15 @@ def cmd_verify(args):
 
 
 def cmd_rotate(args):
-    """New recovery key, escrowed, old recovery slots wiped.
+    """New recovery key, escrowed, and only then the old recovery slots wiped.
 
-    Wipe and enrollment happen in one systemd-cryptenroll call (the newly
-    enrolled slot is excepted from wiping), so there is no window with zero
-    recovery slots. If the subsequent escrow fails, compliance.json flags the
-    device un-escrowed and Intune/portal show it red until a retry succeeds.
+    Order is the whole point. Wiping and re-enrolling in one
+    `systemd-cryptenroll --wipe-slot=recovery --recovery-key` call looks
+    atomic, but it destroys the escrowed key before the replacement is safe: if
+    escrow then fails, the disk carries a recovery keyslot whose key nobody
+    holds — the recovery path is silently gone. Mint, escrow, then wipe. On an
+    escrow failure the orphan slot is dropped and the old, already-escrowed key
+    keeps working; the rotation simply didn't happen.
     """
     state = load_json(STATE_PATH, {})
     config = load_json(CONFIG_PATH, {})
@@ -536,29 +704,29 @@ def cmd_rotate(args):
         die("not enrolled; run `luksmith enroll` first")
     device = state["luks_device"]
 
-    cmd = ["systemd-cryptenroll", "--wipe-slot=recovery", "--recovery-key"]
-    if args.unlock_key_file:
-        cmd.append(f"--unlock-key-file={args.unlock_key_file}")
-    cmd.append(device)
-    p = run(cmd, stdin=None)
-    if p.returncode != 0:
-        die(f"recovery key rotation failed: {(p.stderr or '').strip()}")
-    m = RECOVERY_KEY_RE.search(p.stdout or "")
-    if not m:
-        die("could not parse rotated recovery key from systemd-cryptenroll output")
+    # From the header (systemd-recovery tokens) unioned with what state tracked,
+    # so a slot state lost track of still gets retired. Read BEFORE minting.
+    old = set(recovery_slots(device)) | set(state.get("recovery_slots", []))
 
-    state["recovery_escrowed"] = False
-    save_json(STATE_PATH, state)
-    write_compliance(state)
+    recovery_key, slot = enroll_recovery_key(device, args.unlock_key_file)
+    try:
+        ciphertext = encrypt_to_org_key(recovery_key, config["org_pubkey"])
+        resp = api(config, "POST", "/api/v1/keys",
+                   {"device_id": state["device_id"], "ciphertext": ciphertext},
+                   token=state["device_token"])
+    except SystemExit:  # encrypt_to_org_key/api call die() on failure
+        if slot is not None:
+            wipe_slot(device, slot)  # nobody holds this key; don't leave it open
+        raise
+    del recovery_key, ciphertext
 
-    ciphertext = encrypt_to_org_key(m.group(0), config["org_pubkey"])
-    resp = api(config, "POST", "/api/v1/keys",
-               {"device_id": state["device_id"], "ciphertext": ciphertext},
-               token=state["device_token"])
     state["recovery_escrowed"] = True
     state["escrow_key_id"] = resp.get("key_id")
+    state["recovery_slots"] = [slot] if slot is not None else []
     save_json(STATE_PATH, state)
     write_compliance(state)
+    for s in sorted(old - {slot}):
+        wipe_slot(device, s)
     print(json.dumps({"rotated": True, "escrow_key_id": state["escrow_key_id"]},
                      indent=2))
 
@@ -589,15 +757,13 @@ def do_suspend(state, unlock_key_file):
         new = set(clevis_tpm2_slots(device)) - before
         state["suspend_slot"] = min(new) if new else None
     else:
+        auth_args, env = cryptenroll_auth(unlock_key_file)
         cmd = ["systemd-cryptenroll", "--tpm2-device=auto", "--tpm2-pcrs="]
-        if unlock_key_file:
-            cmd.append(f"--unlock-key-file={unlock_key_file}")
-        cmd.append(device)
-        p = run(cmd, stdin=None)
+        cmd += auth_args + [device]
+        p = run(cmd, stdin=None, env=env)
         if p.returncode != 0:
             die(f"systemd-cryptenroll suspend enrollment failed: {(p.stderr or '').strip()}")
-        m = re.search(r"key slot (\d+)", p.stdout or "")
-        state["suspend_slot"] = int(m.group(1)) if m else None
+        state["suspend_slot"] = parse_slot(p)
     state["suspended"] = True
     save_json(STATE_PATH, state)
     write_compliance(state)
@@ -611,16 +777,15 @@ def clear_suspension(state):
     if slot is None:
         print("luksmith: warning: suspend slot unknown; remove any PCR-less "
               "TPM slot manually", file=sys.stderr)
+    elif state.get("tpm_mode") == "systemd":
+        if not wipe_slot(state["luks_device"], slot):
+            return False
     else:
-        if state.get("tpm_mode") == "systemd":
-            p = run(["systemd-cryptenroll", f"--wipe-slot={slot}",
-                     state["luks_device"]])
-        else:
-            p = run(["clevis", "luks", "unbind", "-d", state["luks_device"],
-                     "-s", str(slot), "-f"])
+        p = run(["clevis", "luks", "unbind", "-d", state["luks_device"],
+                 "-s", str(slot), "-f"])
         if p.returncode != 0:
             print(f"luksmith: warning: could not remove suspend slot {slot}: "
-                  f"{(p.stderr or '').strip()}", file=sys.stderr)
+                  f"{scrub((p.stderr or '').strip())}", file=sys.stderr)
             return False
     state["suspended"] = False
     state.pop("suspend_slot", None)

@@ -705,7 +705,7 @@ class Handler(BaseHTTPRequestHandler):
             rows.append(ROW.format(
                 host=html.escape(d["hostname"]), id=html.escape(d["id"]), seen=seen,
                 boot=html.escape(boot),
-                bootcls="ok" if boot == "tpm_unlock_ok" else "warn",
+                bootcls="ok" if boot in ("tpm_unlock_ok", "tang_unlock_ok") else "warn",
                 escrow="escrowed" if d["active_keys"] else "MISSING",
                 esccls="ok" if d["active_keys"] else "warn"))
         audit = "".join(

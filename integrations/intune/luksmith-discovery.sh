@@ -29,7 +29,7 @@ BOOT=$(get last_boot_class)
 
 [ "$ESCROWED" = "true" ] || ESCROWED=false
 [ "$TPM" = "true" ] || TPM=false
-if [ "$BOOT" = "tpm_unlock_ok" ] || [ "$BOOT" = "no_tpm_binding" ]; then
+if [ "$BOOT" = "tpm_unlock_ok" ] || [ "$BOOT" = "tang_unlock_ok" ] || [ "$BOOT" = "no_tpm_binding" ]; then
     HEALTHY=true
 else
     HEALTHY=false

@@ -144,7 +144,7 @@ sudo luksmith enroll --server https://YOUR-PORTAL:8443 \
   --mode tang --tang-url http://YOUR-TANG:80
 ```
 
-There are no PCRs to drift, so Tang machines never get a post-firmware-update recovery prompt.
+There are no PCRs to drift, so Tang machines never get a post-firmware-update recovery prompt. `verify` reports these boots as `tang_unlock_ok` (portal: *Network unlock*), never `tpm_unlock_ok` — a Tang machine has no TPM, and the portal should say which of the two unlock paths a device actually depends on.
 
 PCR policy is **7 only** (Secure Boot certificates) by default — routine kernel/GRUB updates don't change it, so no recovery prompts after `apt upgrade`. What *does* change it (Secure Boot toggles, dbx/firmware updates): `luksmith check-updates` flags pending fwupd updates marked `affects-fde` before you reboot, and `verify` re-binds automatically after (pass `--unlock-key-file` to let it rebind from scratch when the old binding can't unseal at all).
 
@@ -181,7 +181,7 @@ the escrowed key → confirm it opens the volume.
 ## Security model
 
 - **E2E encryption:** keys are encrypted on the device to the org public key; the server stores ciphertext only. Compromising the server or its backups yields nothing usable without the org private key.
-- **Escrow-first:** TPM convenience is never enabled before the recovery path is durably stored.
+- **Escrow-first:** TPM convenience is never enabled before the recovery path is durably stored. The same ordering governs `rotate`: mint → escrow → *then* wipe the old recovery slot, so a failed escrow leaves the previous (escrowed) key working rather than a keyslot whose key nobody holds. A slot minted by a failed attempt is reclaimed on the next run, superseded slots are retired once their replacement is safe, and the LUKS header is backed up to `/var/lib/luksmith/header-backup/` (0700) before the first keyslot is touched.
 - **Audited retrieval:** every reveal requires a reason and lands in an append-only audit log; so do enrollments and escrows.
 - **Honest ceiling:** TPM auto-unlock with an *unsigned* initramfs (any GRUB-based Ubuntu, luksmith or not) is weaker than BitLocker's signed-boot-chain binding — an attacker with disk access can tamper with the initramfs. This is Ubuntu's argument in LP #1980018 and it's fair. Mitigations: TPM+PIN (`systemd` mode on 24.04+ supports `--tpm2-with-pin`), or accept that the threat model is "lost/stolen laptop, powered off," which PCR-7-bound TPM unlock handles. The recovery key + escrow layers are unaffected either way.
 

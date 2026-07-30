@@ -8,6 +8,7 @@ import json
 import os
 import subprocess
 import sys
+import tempfile
 import unittest
 from unittest import mock
 
@@ -81,7 +82,22 @@ class TestRecoveryKey(unittest.TestCase):
     def test_enroll_parses_key_from_stdout(self):
         with mock.patch.object(luksmith, "run",
                                return_value=proc(f"key:\n{self.KEY}\n")):
-            self.assertEqual(luksmith.enroll_recovery_key("/dev/x", None), self.KEY)
+            self.assertEqual(luksmith.enroll_recovery_key("/dev/x", None),
+                             (self.KEY, None))
+
+    def test_enroll_parses_slot_from_stderr(self):
+        # cryptenroll prints the key on stdout but its slot confirmation on
+        # stderr; parsing stdout alone silently disabled orphan reclamation.
+        p = proc(f"key:\n{self.KEY}\n", 0, "New recovery key enrolled as key slot 4.\n")
+        with mock.patch.object(luksmith, "run", return_value=p):
+            self.assertEqual(luksmith.enroll_recovery_key("/dev/x", None),
+                             (self.KEY, 4))
+
+    def test_errors_never_echo_a_recovery_key(self):
+        with mock.patch("builtins.print") as pr, self.assertRaises(SystemExit):
+            luksmith.die(f"cryptsetup said: {self.KEY}")
+        self.assertNotIn(self.KEY, pr.call_args[0][0])
+        self.assertIn("[redacted]", pr.call_args[0][0])
 
 
 class TestClassifyBoot(unittest.TestCase):
@@ -126,7 +142,13 @@ class TestClassifyBoot(unittest.TestCase):
             raise AssertionError(cmd)
         state = {"luks_device": "/dev/sda3", "tpm_mode": "tang"}
         with mock.patch.object(luksmith, "run", side_effect=fake):
-            self.assertEqual(luksmith.classify_boot(state), "tpm_unlock_ok")
+            # not "tpm_unlock_ok": a tang machine has no TPM to report on.
+            self.assertEqual(luksmith.classify_boot(state), "tang_unlock_ok")
+
+    def test_tang_binding_missing_is_labelled_tang(self):
+        state = {"luks_device": "/dev/sda3", "tpm_mode": "tang"}
+        with mock.patch.object(luksmith, "run", return_value=proc("")):
+            self.assertEqual(luksmith.classify_boot(state), "tang_binding_missing")
 
     def test_tang_server_unreachable_means_fallback(self):
         def fake(cmd, **kw):
@@ -200,23 +222,38 @@ class TestSuspend(unittest.TestCase):
 
     def test_systemd_suspend_uses_empty_pcr_list(self):
         state = {"luks_device": "/dev/sda3", "tpm_mode": "systemd"}
-        calls = []
+        calls, envs = [], []
 
         def fake(cmd, **kw):
             calls.append(cmd)
-            return proc("New TPM2 token enrolled as key slot 3.")
+            envs.append(kw.get("env"))
+            return proc("", 0, "New TPM2 token enrolled as key slot 3.")
 
-        with mock.patch.object(luksmith, "run", side_effect=fake), \
-                mock.patch.object(luksmith, "has_tpm", return_value=True), \
-                mock.patch.object(luksmith, "save_json"), \
-                mock.patch.object(luksmith, "write_compliance"), \
-                mock.patch("builtins.print"):
-            luksmith.do_suspend(state, "/tmp/pass")
+        with tempfile.NamedTemporaryFile("w", suffix=".key") as kf:
+            kf.write("hunter2")
+            kf.flush()
+            with mock.patch.object(luksmith, "run", side_effect=fake), \
+                    mock.patch.object(luksmith, "has_tpm", return_value=True), \
+                    mock.patch.object(luksmith, "save_json"), \
+                    mock.patch.object(luksmith, "write_compliance"), \
+                    mock.patch("builtins.print"):
+                luksmith.do_suspend(state, kf.name)
         self.assertEqual(calls[0][:2], ["systemd-cryptenroll", "--tpm2-device=auto"])
         self.assertIn("--tpm2-pcrs=", calls[0])
-        self.assertIn("--unlock-key-file=/tmp/pass", calls[0])
-        self.assertEqual(state["suspend_slot"], 3)
+        # $PASSWORD, not --unlock-key-file: the latter needs systemd >= 251 and
+        # aborts on Ubuntu 22.04 (systemd 249).
+        self.assertFalse([a for a in calls[0] if a.startswith("--unlock-key-file")])
+        self.assertEqual(envs[0]["PASSWORD"], "hunter2")
+        self.assertEqual(state["suspend_slot"], 3)  # parsed from stderr
         self.assertTrue(state["suspended"])
+
+    def test_with_pin_keeps_keyfile_flag(self):
+        # --tpm2-with-pin is systemd 251+ anyway, and $PASSWORD would be
+        # swallowed by its new-PIN prompt.
+        with tempfile.NamedTemporaryFile("w", suffix=".key") as kf:
+            args, env = luksmith.cryptenroll_auth(kf.name, with_pin=True)
+        self.assertEqual(args, [f"--unlock-key-file={kf.name}"])
+        self.assertIsNone(env)
 
     def test_clear_suspension_unbinds_and_clears(self):
         state = {"luks_device": "/dev/sda3", "tpm_mode": "clevis",
@@ -295,7 +332,8 @@ class TestWithPin(unittest.TestCase):
                 luksmith, "run",
                 side_effect=lambda cmd, **kw: (calls.append(cmd), proc(""))[1]):
             luksmith.tpm_bind("/dev/x", "systemd", "7", None, with_pin=True)
-        self.assertIn("--tpm2-with-pin=yes", calls[0])
+        enroll = next(c for c in calls if c[0] == "systemd-cryptenroll")
+        self.assertIn("--tpm2-with-pin=yes", enroll)
 
     def test_systemd_bind_without_pin_omits_flag(self):
         calls = []
@@ -303,7 +341,8 @@ class TestWithPin(unittest.TestCase):
                 luksmith, "run",
                 side_effect=lambda cmd, **kw: (calls.append(cmd), proc(""))[1]):
             luksmith.tpm_bind("/dev/x", "systemd", "7", None)
-        self.assertNotIn("--tpm2-with-pin=yes", calls[0])
+        enroll = next(c for c in calls if c[0] == "systemd-cryptenroll")
+        self.assertNotIn("--tpm2-with-pin=yes", enroll)
 
     def test_clevis_mode_rejects_pin(self):
         args = mock.Mock(mode="clevis", with_pin=True)
@@ -387,6 +426,127 @@ class TestDistro(unittest.TestCase):
         cmds = [c[0] for c in calls]
         self.assertNotIn("dracut", cmds)
         self.assertNotIn("update-initramfs", cmds)
+
+
+KEY = "cbdefghi-jklnrtuv-cbdefghi-jklnrtuv-cbdefghi-jklnrtuv-cbdefghi-jklnrtuv"
+
+
+class TestRecoverySlotParse(unittest.TestCase):
+    DUMP = """LUKS header information
+Keyslots:
+  0: luks2
+\tKey:        512 bits
+  1: luks2
+\tKey:        512 bits
+  2: luks2
+Tokens:
+  0: clevis
+\tKeyslot:  1
+  1: systemd-recovery
+\tKeyslot:  2
+Digests:
+  0: pbkdf2
+"""
+
+    def test_only_recovery_token_slots(self):
+        with mock.patch.object(luksmith, "run", return_value=proc(self.DUMP)):
+            self.assertEqual(luksmith.recovery_slots("/dev/sda3"), [2])
+
+    def test_dump_failure_is_empty(self):
+        with mock.patch.object(luksmith, "run", return_value=proc("", 1)):
+            self.assertEqual(luksmith.recovery_slots("/dev/sda3"), [])
+
+
+class TestWipeSlot(unittest.TestCase):
+    def test_prefers_cryptenroll_so_the_token_goes_too(self):
+        calls = []
+        with mock.patch.object(
+                luksmith, "run",
+                side_effect=lambda cmd, **kw: (calls.append(cmd), proc(""))[1]):
+            self.assertTrue(luksmith.wipe_slot("/dev/sda3", 2))
+        self.assertEqual(calls, [["systemd-cryptenroll", "--wipe-slot=2", "/dev/sda3"]])
+
+    def test_falls_back_to_killslot(self):
+        calls = []
+
+        def fake(cmd, **kw):
+            calls.append(cmd)
+            return proc("", 127 if cmd[0] == "systemd-cryptenroll" else 0)
+        with mock.patch.object(luksmith, "run", side_effect=fake):
+            self.assertTrue(luksmith.wipe_slot("/dev/sda3", 2))
+        self.assertEqual(calls[1], ["cryptsetup", "luksKillSlot", "-q", "/dev/sda3", "2"])
+
+
+class TestEscrowFirstSlotHygiene(unittest.TestCase):
+    """Nothing that opens the disk may be destroyed before its replacement is
+    escrowed, and nothing whose key nobody holds may be left behind."""
+
+    def _events(self, state, fn, escrow_ok=True):
+        events = []
+
+        def fake_api(config, method, path, payload=None, token=None):
+            events.append("escrow")
+            if not escrow_ok:
+                luksmith.die("server returned 500")
+            return {"key_id": "k2"}
+
+        def fake_wipe(device, slot):
+            events.append(("wipe", slot))
+            return True
+
+        with mock.patch.object(
+                luksmith, "load_json",
+                side_effect=lambda p, d=None: state if p == luksmith.STATE_PATH
+                else {"server_url": "https://p", "org_pubkey": "/o.pem"}), \
+                mock.patch.object(luksmith, "recovery_slots", return_value=[1]), \
+                mock.patch.object(luksmith, "enroll_recovery_key",
+                                  return_value=(KEY, 5)), \
+                mock.patch.object(luksmith, "encrypt_to_org_key", return_value="ct"), \
+                mock.patch.object(luksmith, "api", side_effect=fake_api), \
+                mock.patch.object(luksmith, "wipe_slot", side_effect=fake_wipe), \
+                mock.patch.object(luksmith, "header_backup"), \
+                mock.patch.object(luksmith, "save_json"), \
+                mock.patch.object(luksmith, "write_compliance"), \
+                mock.patch("builtins.print"):
+            try:
+                fn()
+            except SystemExit:
+                events.append("exit")
+        return events
+
+    def test_enroll_reclaims_orphan_then_escrows_then_retires_superseded(self):
+        state = {"device_id": "d", "device_token": "t", "luks_device": "/dev/sda3",
+                 "pending_recovery_slot": 6, "recovery_slots": [1]}
+        args = mock.Mock(mode="systemd", with_pin=False, tang_url=None,
+                         server=None, org_pubkey=None, enroll_secret=None,
+                         device="/dev/sda3", unlock_key_file=None,
+                         no_tpm=True, pcrs="7")
+        events = self._events(state, lambda: luksmith.cmd_enroll(args))
+        # slot 6 was minted but never escrowed by a previous attempt -> reclaim
+        # it up front rather than mint a 33rd keyslot over the machine's life.
+        # Slot 1's key was superseded by this escrow, so it goes only after.
+        self.assertEqual(events, [("wipe", 6), "escrow", ("wipe", 1)])
+        self.assertEqual(state["recovery_slots"], [5])
+        self.assertNotIn("pending_recovery_slot", state)
+
+    def test_rotate_escrows_before_wiping_the_old_key(self):
+        state = {"device_id": "d", "device_token": "t", "luks_device": "/dev/sda3",
+                 "recovery_slots": [1]}
+        events = self._events(
+            state, lambda: luksmith.cmd_rotate(mock.Mock(unlock_key_file=None)))
+        self.assertEqual(events, ["escrow", ("wipe", 1)])
+        self.assertEqual(state["recovery_slots"], [5])
+
+    def test_rotate_escrow_failure_drops_the_orphan_and_keeps_the_old_key(self):
+        state = {"device_id": "d", "device_token": "t", "luks_device": "/dev/sda3",
+                 "recovery_slots": [1], "recovery_escrowed": True}
+        events = self._events(
+            state, lambda: luksmith.cmd_rotate(mock.Mock(unlock_key_file=None)),
+            escrow_ok=False)
+        # the new slot nobody holds a key for is wiped; slot 1 survives
+        self.assertEqual(events, ["escrow", ("wipe", 5), "exit"])
+        self.assertEqual(state["recovery_slots"], [1])
+        self.assertTrue(state["recovery_escrowed"])
 
 
 if __name__ == "__main__":

@@ -137,7 +137,10 @@ function roleTone(role: Role): Tone {
 function bootBadge(r: Report | null): { label: string; tone: Tone } {
   const bc = r?.boot_class;
   if (bc === "tpm_unlock_ok") return { label: "TPM unlock", tone: "ok" };
-  if (bc === "fallback_used" || bc === "tpm_binding_missing")
+  // Tang machines have no TPM at all — labelling their network unlock "TPM
+  // unlock" contradicted the same row's TPM column.
+  if (bc === "tang_unlock_ok") return { label: "Network unlock", tone: "ok" };
+  if (bc === "fallback_used" || bc === "tpm_binding_missing" || bc === "tang_binding_missing")
     return { label: "Fallback used", tone: "bad" };
   return { label: "No TPM", tone: "muted" };
 }
@@ -520,11 +523,16 @@ function RevealModal({
 function StatTiles({ devices }: { devices: Device[] }) {
   const total = devices.length;
   const escrowed = devices.filter((d) => d.active_keys > 0).length;
-  const tpm = devices.filter((d) => d.last_report?.boot_class === "tpm_unlock_ok").length;
+  const tpm = devices.filter(
+    (d) =>
+      d.last_report?.boot_class === "tpm_unlock_ok" ||
+      d.last_report?.boot_class === "tang_unlock_ok",
+  ).length;
   const fallback = devices.filter(
     (d) =>
       d.last_report?.boot_class === "fallback_used" ||
-      d.last_report?.boot_class === "tpm_binding_missing",
+      d.last_report?.boot_class === "tpm_binding_missing" ||
+      d.last_report?.boot_class === "tang_binding_missing",
   ).length;
   const unescrowed = total - escrowed;
 
@@ -555,7 +563,7 @@ function StatTiles({ devices }: { devices: Device[] }) {
         </div>
       </div>
       <div className="stat-tile">
-        <span className="stat-label">TPM-bound</span>
+        <span className="stat-label">Auto-unlocking</span>
         <span className="stat-value">{tpm}</span>
       </div>
       <div className={`stat-tile ${fallback > 0 ? "stat-tile-warn" : ""}`}>
